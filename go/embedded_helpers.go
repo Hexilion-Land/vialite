@@ -16,6 +16,8 @@ func (e nativeExitError) Error() string {
 
 type nativeSymbols struct {
 	createIsolate   func(unsafe.Pointer, *unsafe.Pointer, *unsafe.Pointer) int
+	attachThread    func(unsafe.Pointer, *unsafe.Pointer) int
+	detachThread    func(unsafe.Pointer) int
 	tearDownIsolate func(unsafe.Pointer) int
 	init            func(unsafe.Pointer, string) int
 	run             func(unsafe.Pointer) int

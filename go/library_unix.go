@@ -2,7 +2,20 @@
 
 package vialite
 
-import "github.com/ebitengine/purego"
+import (
+	"os/signal"
+	"syscall"
+
+	"github.com/ebitengine/purego"
+)
+
+// ignoreBrokenPipeSignal keeps a closed player connection from ending the
+// process: the runtime's own threads write to those sockets, and Go kills the
+// process when a SIGPIPE lands on a thread it did not start. This applies to the
+// whole process; the writes themselves still fail with EPIPE.
+func ignoreBrokenPipeSignal() {
+	signal.Ignore(syscall.SIGPIPE)
+}
 
 func loadNativeSymbols(path string) (*nativeSymbols, error) {
 	lib, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
@@ -11,6 +24,8 @@ func loadNativeSymbols(path string) (*nativeSymbols, error) {
 	}
 	s := &nativeSymbols{}
 	purego.RegisterLibFunc(&s.createIsolate, lib, "graal_create_isolate")
+	purego.RegisterLibFunc(&s.attachThread, lib, "graal_attach_thread")
+	purego.RegisterLibFunc(&s.detachThread, lib, "graal_detach_thread")
 	purego.RegisterLibFunc(&s.tearDownIsolate, lib, "graal_tear_down_isolate")
 	purego.RegisterLibFunc(&s.init, lib, "vialite_init")
 	purego.RegisterLibFunc(&s.run, lib, "vialite_run")

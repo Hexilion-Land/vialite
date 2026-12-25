@@ -51,6 +51,15 @@ translated address Gate should dial. Subprocess mode starts the released native
 binary and is the default path. Embedded mode loads `libvialite.so` through
 `purego` where that runtime shape is viable.
 
+A `graal_isolatethread_t*` is only valid on the OS thread it was created or
+attached on, while Go moves goroutines between OS threads. Embedded mode
+therefore locks one goroutine to the thread that created the isolate and makes
+every call there, including backend additions and removals from other
+goroutines. The blocking `vialite_run` gets a second locked thread, attached
+with `graal_attach_thread`. Embedded mode also ignores `SIGPIPE` for the whole
+process, because Go would otherwise exit when the runtime writes to a connection
+a player has closed.
+
 ### Gate Adapter
 
 The Gate adapter is intentionally small. It converts YAML-friendly config

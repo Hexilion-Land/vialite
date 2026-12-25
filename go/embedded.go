@@ -2,6 +2,7 @@ package vialite
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -11,12 +12,22 @@ type embeddedRunner struct {
 	healthy  atomic.Bool
 	backends map[string]string
 
-	mu      sync.Mutex
-	symbols *nativeSymbols
-	thread  unsafe.Pointer
+	mu           sync.Mutex
+	symbols      *nativeSymbols
+	thread       unsafe.Pointer
+	calls        chan<- func(thread unsafe.Pointer)
+	callsStopped <-chan struct{}
 }
 
 func (r *embeddedRunner) run(ctx context.Context, s *Server) error {
+	// The isolate thread returned by graal_create_isolate is only valid on the
+	// OS thread that created it; using it from another one crashes the process.
+	// Stay on this OS thread until the isolate is torn down, and make every call
+	// except the blocking vialite_run here (see onRuntimeThread).
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	ignoreBrokenPipeSignal()
+
 	lib, err := locateLibrary(ctx, s.opts)
 	if err != nil {
 		return err
@@ -46,9 +57,13 @@ func (r *embeddedRunner) run(ctx context.Context, s *Server) error {
 		}
 		storeBackendAddress(r.backends, backend.Name, addr)
 	}
+	calls := make(chan func(thread unsafe.Pointer))
+	callsStopped := make(chan struct{})
 	r.mu.Lock()
 	r.symbols = symbols
 	r.thread = thread
+	r.calls = calls
+	r.callsStopped = callsStopped
 	r.mu.Unlock()
 	r.healthy.Store(true)
 	s.markReady(nil)
@@ -56,12 +71,33 @@ func (r *embeddedRunner) run(ctx context.Context, s *Server) error {
 		r.mu.Lock()
 		r.symbols = nil
 		r.thread = nil
+		r.calls = nil
+		r.callsStopped = nil
 		r.backends = nil
 		r.mu.Unlock()
 		r.healthy.Store(false)
 	}()
 
-	return r.runNative(ctx, symbols, thread)
+	return r.runNative(ctx, symbols, isolate, thread, calls, callsStopped)
+}
+
+// onRuntimeThread runs call on the OS thread that created the isolate, which
+// runNative serves. Go moves goroutines between OS threads, so callers cannot
+// use the isolate thread themselves; attaching each caller's thread instead
+// would grow the runtime, which keeps memory for every thread that ever attached.
+// It returns ErrNotStarted once the runtime is stopping.
+func (r *embeddedRunner) onRuntimeThread(call func(thread unsafe.Pointer)) error {
+	called := make(chan struct{})
+	select {
+	case r.calls <- func(thread unsafe.Pointer) {
+		call(thread)
+		close(called)
+	}:
+		<-called
+		return nil
+	case <-r.callsStopped:
+		return ErrNotStarted
+	}
 }
 
 func (r *embeddedRunner) isHealthy() bool {
@@ -102,7 +138,12 @@ func (r *embeddedRunner) addBackend(ctx context.Context, backend Backend) (strin
 	if _, ok := r.backends[key]; ok {
 		return "", ErrDuplicateBackend
 	}
-	addr := r.symbols.addBackend(r.thread, string(data))
+	var addr string
+	if err := r.onRuntimeThread(func(thread unsafe.Pointer) {
+		addr = r.symbols.addBackend(thread, string(data))
+	}); err != nil {
+		return "", err
+	}
 	if addr == "" {
 		return "", ErrBackendNotFound
 	}
@@ -130,7 +171,13 @@ func (r *embeddedRunner) removeBackend(ctx context.Context, name string) error {
 	if _, ok := r.backends[key]; !ok {
 		return ErrBackendNotFound
 	}
-	if code := r.symbols.removeBackend(r.thread, name); code != 0 {
+	var code int
+	if err := r.onRuntimeThread(func(thread unsafe.Pointer) {
+		code = r.symbols.removeBackend(thread, name)
+	}); err != nil {
+		return err
+	}
+	if code != 0 {
 		return ErrBackendNotFound
 	}
 	for alias := range r.backends {
@@ -141,21 +188,48 @@ func (r *embeddedRunner) removeBackend(ctx context.Context, name string) error {
 	return nil
 }
 
-func (r *embeddedRunner) runNative(ctx context.Context, symbols *nativeSymbols, thread unsafe.Pointer) error {
+// runNative blocks one OS thread in vialite_run and serves calls on the current
+// one, which must be the OS thread that created the isolate. It closes
+// callsStopped as soon as it stops serving, before waiting for the runtime to
+// stop: a caller left waiting would hold r.mu and block address lookups too.
+func (r *embeddedRunner) runNative(
+	ctx context.Context,
+	symbols *nativeSymbols,
+	isolate, thread unsafe.Pointer,
+	calls <-chan func(thread unsafe.Pointer),
+	callsStopped chan<- struct{},
+) error {
 	done := make(chan error, 1)
-	go func() {
-		if code := symbols.run(thread); code != 0 {
-			done <- nativeExitError{op: "run", code: code}
-			return
-		}
-		done <- nil
-	}()
+	go func() { done <- runAttached(symbols, isolate) }()
 
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		_ = symbols.shutdown(thread)
-		return <-done
+	for {
+		select {
+		case err := <-done:
+			close(callsStopped)
+			return err
+		case call := <-calls:
+			call(thread)
+		case <-ctx.Done():
+			close(callsStopped)
+			_ = symbols.shutdown(thread)
+			return <-done
+		}
 	}
+}
+
+// runAttached runs vialite_run on its own OS thread, attached to the isolate for
+// as long as the call lasts. It detaches before returning, so the isolate is
+// never torn down while this thread is still attached.
+func runAttached(symbols *nativeSymbols, isolate unsafe.Pointer) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var thread unsafe.Pointer
+	if code := symbols.attachThread(isolate, &thread); code != 0 {
+		return nativeExitError{op: "attach_thread", code: code}
+	}
+	defer func() { _ = symbols.detachThread(thread) }()
+	if code := symbols.run(thread); code != 0 {
+		return nativeExitError{op: "run", code: code}
+	}
+	return nil
 }

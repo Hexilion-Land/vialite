@@ -8,6 +8,9 @@ import (
 	"github.com/ebitengine/purego"
 )
 
+// ignoreBrokenPipeSignal does nothing: Windows has no SIGPIPE.
+func ignoreBrokenPipeSignal() {}
+
 func loadNativeSymbols(path string) (*nativeSymbols, error) {
 	handle, err := syscall.LoadLibrary(path)
 	if err != nil {
@@ -16,6 +19,8 @@ func loadNativeSymbols(path string) (*nativeSymbols, error) {
 	lib := uintptr(handle)
 	s := &nativeSymbols{}
 	purego.RegisterLibFunc(&s.createIsolate, lib, "graal_create_isolate")
+	purego.RegisterLibFunc(&s.attachThread, lib, "graal_attach_thread")
+	purego.RegisterLibFunc(&s.detachThread, lib, "graal_detach_thread")
 	purego.RegisterLibFunc(&s.tearDownIsolate, lib, "graal_tear_down_isolate")
 	purego.RegisterLibFunc(&s.init, lib, "vialite_init")
 	purego.RegisterLibFunc(&s.run, lib, "vialite_run")
