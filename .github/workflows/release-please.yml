@@ -12,6 +12,9 @@ permissions:
 
 jobs:
   release-please:
+    # Hexilion-Land fork: never cut upstream-style releases or dispatch Gate bumps.
+    # Kept (not deleted) so upstream merges stay clean and go tests can read it.
+    if: github.repository == 'minekube/vialite'
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.rp.outputs.release_created }}

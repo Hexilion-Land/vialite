@@ -75,6 +75,9 @@ env:
 
 jobs:
   bump:
+    # Hexilion-Land fork: build/via.version is bumped by hand here.
+    # Kept (not deleted) so upstream merges stay clean.
+    if: github.repository == 'minekube/vialite'
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
